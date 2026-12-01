@@ -153,6 +153,14 @@ def sign_pdf_file_endpoint(request, file_id):
     verify_stored_file(sf, data_key, ['aes'])
     raw_pdf = b''.join(open_stored_file(sf, data_key, 'aes'))
 
+    existing = verify_pdf_signature(raw_pdf, _get_trust_certs())
+    if existing.get('signed') and existing.get('valid'):
+        return JsonResponse({
+            'ok': True,
+            'warning': True,
+            'message': 'PDF ini sudah ditandatangani dan valid. Tidak perlu ditandatangani ulang.',
+        })
+
     root = ensure_root_ca()
     signed_pdf = embed_signature_to_pdf_bytes(
         pdf_bytes=raw_pdf,

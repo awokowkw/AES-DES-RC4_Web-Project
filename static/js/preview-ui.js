@@ -348,6 +348,13 @@
       // --- AKHIR PENGGANTI ---
 
       if (!res.ok) throw new Error(data.error || 'Gagal menandatangani PDF');
+
+      if (data.warning) {
+        if (statusEl) statusEl.innerHTML = `<span style="color:#b45309;font-weight:600;">⚠ ${data.message}</span>`;
+        await loadSignatureStatus(fileId);
+        return;
+      }
+
       await loadSignatureStatus(fileId);
     } catch (err) {
       if (statusEl) statusEl.innerHTML = `<span style="color:#dc2626;">✕ ${err.message}</span>`;
