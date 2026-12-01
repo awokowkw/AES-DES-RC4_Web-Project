@@ -6,7 +6,12 @@ from django.views.decorators.http import require_GET, require_POST
 from accounts import keystore
 from accounts.decorators import vault_unlocked
 from vault.models import StoredFile
-from vault.services import open_stored_file, overwrite_encrypted_bytes, stored_filename
+from vault.services import (
+    open_stored_file,
+    overwrite_encrypted_bytes,
+    stored_filename,
+    verify_stored_file,
+)
 from .cert_utils import ensure_root_ca, ensure_user_signing_key
 from .models import RootCA, UserSigningKey
 from .pdf_signer import embed_signature_to_pdf_bytes, verify_pdf_signature
@@ -111,15 +116,15 @@ def download_my_certificate(request):
 @require_GET
 def pdf_signature_status_endpoint(request, file_id):
     """Mengecek status digital signature file PDF di vault."""
-    sf = get_object_or_404(StoredFile, id=file_id)
+    sf = get_object_or_404(StoredFile, id=file_id, owner=request.user)
     data_key = request.data_key
     filename = stored_filename(sf, data_key)
 
     if not filename.lower().endswith('.pdf'):
         return JsonResponse({'is_pdf': False})
 
-    with open_stored_file(sf, data_key, algo='aes') as f:
-        pdf_bytes = f.read()
+    verify_stored_file(sf, data_key, ['aes'])
+    pdf_bytes = b''.join(open_stored_file(sf, data_key, 'aes'))
 
     result = verify_pdf_signature(pdf_bytes, _get_trust_certs())
 
@@ -145,14 +150,16 @@ def sign_pdf_file_endpoint(request, file_id):
 
     key_obj = ensure_user_signing_key(request.user, data_key)
 
-    with open_stored_file(sf, data_key, algo='aes') as f:
-        raw_pdf = f.read()
+    verify_stored_file(sf, data_key, ['aes'])
+    raw_pdf = b''.join(open_stored_file(sf, data_key, 'aes'))
 
+    root = ensure_root_ca()
     signed_pdf = embed_signature_to_pdf_bytes(
         pdf_bytes=raw_pdf,
-        priv_pem=key_obj.private_key_pem,
+        priv_pem=key_obj.encrypted_private_key_pem,
         cert_pem=key_obj.certificate_pem,
         passphrase=data_key,
+        chain_certs_pem=[root.certificate_pem],
     )
 
     overwrite_encrypted_bytes(request.user, data_key, sf, signed_pdf)

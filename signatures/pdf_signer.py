@@ -1,18 +1,19 @@
 import io
 from asn1crypto import keys as asn1_keys, pem, x509 as asn1_x509
-from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from django.core.files.uploadedfile import SimpleUploadedFile
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pyhanko.sign import fields, signers, validation
 from pyhanko_certvalidator import ValidationContext
-from .cert_utils import ensure_user_signing_key
+from pyhanko_certvalidator.registry import SimpleCertificateStore
+from .cert_utils import ensure_root_ca, ensure_user_signing_key, generate_keypair_and_cert
 
 
-def _build_pyhanko_signer(priv_pem: str, cert_pem: str, passphrase: bytes) -> signers.SimpleSigner:
-    """Memuat Private Key & Certificate PEM dari memori ke objek SimpleSigner pyhanko."""
-    # 1. Dekripsi private key menggunakan cryptography lalu ubah ke format PKCS#8 DER
+def _build_pyhanko_signer(priv_pem: str, cert_pem: str, passphrase: bytes,
+                          chain_certs_pem: list[str] | None = None) -> signers.SimpleSigner:
+    """Memuat Private Key & Certificate PEM dari memori ke objek SimpleSigner pyhanko.
+    chain_certs_pem (mis. Root CA) ikut tertanam di rantai sertifikat PDF."""
     priv_obj = serialization.load_pem_private_key(
         priv_pem.encode('utf-8'),
         password=passphrase,
@@ -24,19 +25,30 @@ def _build_pyhanko_signer(priv_pem: str, cert_pem: str, passphrase: bytes) -> si
     )
     signing_key = asn1_keys.PrivateKeyInfo.load(priv_der)
 
-    # 2. Konversi sertifikat PEM ke objek asn1crypto Certificate
     _, _, cert_der = pem.unarmor(cert_pem.encode('utf-8'))
     signing_cert = asn1_x509.Certificate.load(cert_der)
+
+    cert_registry = None
+    if chain_certs_pem:
+        chain = []
+        for c in chain_certs_pem:
+            if not c:
+                continue
+            _, _, der = pem.unarmor(c.encode('utf-8'))
+            chain.append(asn1_x509.Certificate.load(der))
+        if chain:
+            cert_registry = SimpleCertificateStore.from_certs(chain)
 
     return signers.SimpleSigner(
         signing_cert=signing_cert,
         signing_key=signing_key,
-        cert_registry=None,
+        cert_registry=cert_registry,
     )
 
 
-def embed_signature_to_pdf_bytes(pdf_bytes: bytes, priv_pem: str, cert_pem: str, passphrase: bytes) -> bytes:
-    signer = _build_pyhanko_signer(priv_pem, cert_pem, passphrase)
+def embed_signature_to_pdf_bytes(pdf_bytes: bytes, priv_pem: str, cert_pem: str,
+                                 passphrase: bytes, chain_certs_pem: list[str] | None = None) -> bytes:
+    signer = _build_pyhanko_signer(priv_pem, cert_pem, passphrase, chain_certs_pem)
     writer = IncrementalPdfFileWriter(io.BytesIO(pdf_bytes), strict=False)
     fields.append_signature_field(writer, sig_field_spec=fields.SigFieldSpec('SynkOwnerSignature'))
 
@@ -55,13 +67,32 @@ def sign_uploaded_pdf_if_needed(user, passphrase: bytes, uploaded_file):
         return uploaded_file
 
     key_obj = ensure_user_signing_key(user, passphrase)
+    root = ensure_root_ca()
     raw_pdf = uploaded_file.read()
-    signed_pdf = embed_signature_to_pdf_bytes(
-        raw_pdf,
-        key_obj.encrypted_private_key_pem,
-        key_obj.certificate_pem,
-        passphrase,
-    )
+    try:
+        signed_pdf = embed_signature_to_pdf_bytes(
+            raw_pdf,
+            key_obj.encrypted_private_key_pem,
+            key_obj.certificate_pem,
+            passphrase,
+            chain_certs_pem=[root.certificate_pem],
+        )
+    except ValueError:
+        # Key lama terenkripsi dengan passphrase berbeda (mis. dibuat saat
+        # data_key belum tersedia). Buat ulang dengan passphrase saat ini.
+        from .models import UserSigningKey
+        UserSigningKey.objects.filter(user=user).delete()
+        pub, enc_priv, cert = generate_keypair_and_cert(user.username, passphrase, root)
+        key_obj = UserSigningKey.objects.create(
+            user=user, public_key_pem=pub,
+            encrypted_private_key_pem=enc_priv, certificate_pem=cert)
+        signed_pdf = embed_signature_to_pdf_bytes(
+            raw_pdf,
+            key_obj.encrypted_private_key_pem,
+            key_obj.certificate_pem,
+            passphrase,
+            chain_certs_pem=[root.certificate_pem],
+        )
     return SimpleUploadedFile(
         uploaded_file.name,
         signed_pdf,
